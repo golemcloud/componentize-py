@@ -869,7 +869,7 @@ impl ComponentGenerator<'_> {
         let component = link::link_libraries(&libraries, self.stack_size)?;
 
         let stubbed_component = if self.stub_wasi {
-            stubwasi::link_stub_modules(libraries)?
+            stubwasi::link_stub_modules(libraries, self.stack_size)?
         } else {
             None
         };

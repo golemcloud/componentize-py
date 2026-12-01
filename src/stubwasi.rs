@@ -11,10 +11,20 @@ use crate::Library;
 
 type LinkedStubModules = Option<(Vec<u8>, Box<dyn Fn(u32) -> u32>)>;
 
-pub fn link_stub_modules(libraries: Vec<Library>) -> Result<LinkedStubModules, Error> {
+/// Links the libraries with stub WASI adapters. `stack_size` must be the one
+/// that the pre-initialized component was linked with: the linker places each
+/// library's data after the stack, and pre-initialization copies the memory of
+/// that component into this one.
+pub fn link_stub_modules(
+    libraries: Vec<Library>,
+    stack_size: Option<u32>,
+) -> Result<LinkedStubModules, Error> {
     let mut wasi_imports = BTreeMap::new();
     let mut linker = wit_component::Linker::default();
     linker.use_built_in_libdl(true).encoder().validate(true);
+    if let Some(stack_size) = stack_size {
+        linker.stack_size(stack_size);
+    }
 
     for Library {
         name,

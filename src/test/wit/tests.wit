@@ -243,6 +243,8 @@ world tests {
 
   export lower-numbers: func() -> u32;
 
+  export lower-record: func() -> frame;
+
   export reject-moved-resource: func(thing: thing);
 
   import take-thing: func(thing: thing);

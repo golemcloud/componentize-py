@@ -1249,7 +1249,19 @@ fn filesystem() -> Result<()> {
 #[test]
 fn lower_numbers() -> Result<()> {
     TESTER.test(|world, store, runtime| {
-        assert_eq!(40 + 2, runtime.block_on(world.call_lower_numbers(store))?);
+        // `foo` adds 2; the imported float's constructor adds 1 and `get` adds 3.
+        assert_eq!(
+            (40 + 2) + (100 + 1 + 3),
+            runtime.block_on(world.call_lower_numbers(store))?
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn lower_record() -> Result<()> {
+    TESTER.test(|world, store, runtime| {
+        assert_eq!(40, runtime.block_on(world.call_lower_record(store))?.id);
         Ok(())
     })
 }

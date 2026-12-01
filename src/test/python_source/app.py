@@ -292,6 +292,19 @@ class Tests(tests.WorldExports):
             def __index__(self) -> int:
                 return 40
 
+        # Each conversion returns the next number, so the host sees a later
+        # number when the runtime converts a value more than once.
+        class Counter:
+            def __init__(self, first: int) -> None:
+                self.next = first
+
+            def __index__(self) -> int:
+                self.next += 1
+                return self.next - 1
+
+            def __float__(self) -> float:
+                return float(self.__index__())
+
         for value, error in ((2**32, OverflowError), ("40", TypeError), (40.5, TypeError)):
             try:
                 simple_import_and_export.foo(value)
@@ -299,7 +312,22 @@ class Tests(tests.WorldExports):
                 pass
             else:
                 unreachable()
-        return simple_import_and_export.foo(Index())
+        assert simple_import_and_export.foo(Index()) == 42
+        return simple_import_and_export.foo(Counter(40)) + int(imports.resource_floats.Float(Counter(100)).get())
+
+    def lower_record(self) -> tests.Frame:
+        # Each read of `id` returns the next number, so the host sees a later
+        # number when the runtime reads the field more than once.
+        class Frame:
+            def __init__(self) -> None:
+                self.next = 40
+
+            @property
+            def id(self) -> int:
+                self.next += 1
+                return self.next - 1
+
+        return Frame()  # type: ignore[return-value]
 
     def reject_moved_resource(self, thing: imports.resource_alias1.Thing):
         tests.take_thing(thing)

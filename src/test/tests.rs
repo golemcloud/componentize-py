@@ -1160,6 +1160,32 @@ class Stub(wit.WorldExports):
     Ok(())
 }
 
+/// The build's entropy comes from its inputs. The component that the previous
+/// build wrote into a Python path entry is not an input, while another source
+/// file is.
+#[test]
+fn output_in_the_python_path_is_not_a_build_input() -> Result<()> {
+    let app = r#"
+import os
+import wit
+
+VALUE = os.urandom(16).hex()
+
+@wit.guest
+class Stub(wit.WorldExports):
+    def f(self) -> str:
+        return VALUE
+"#;
+    let tempdir = tempfile::tempdir()?;
+    let first = build_stubbed_and_call(tempdir.path(), app, None)?;
+    assert!(tempdir.path().join("app.wasm").exists());
+    assert_eq!(first, build_stubbed_and_call(tempdir.path(), app, None)?);
+
+    std::fs::write(tempdir.path().join("other.py"), "")?;
+    assert_ne!(first, build_stubbed_and_call(tempdir.path(), app, None)?);
+    Ok(())
+}
+
 /// Config-owned worlds only, so there is no synthesized module and no single
 /// name to guess; `multiworld_intersect` never imports a helper.
 #[test]

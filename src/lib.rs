@@ -890,7 +890,7 @@ impl ComponentGenerator<'_> {
         // applications that share the same libraries still get different
         // values.  The runtime reseeds `random` from the host before the first
         // export call.
-        let digest = build_digest(&component, self.app_name, python_path)?;
+        let digest = build_digest(&component, self.app_name, python_path, self.output_path)?;
         let random_bytes = (0u32..1024)
             .flat_map(|counter| {
                 Sha256::new()
@@ -1417,9 +1417,23 @@ fn is_wasip2_cli(interface_name: &str) -> bool {
 /// Returns the SHA-256 of the linked component, the application name and the
 /// relative path and content of every file in each Python path entry, in
 /// sorted order. A symbolic link counts as its target path, not as the content
-/// it points to.
-fn build_digest(component: &[u8], app_name: &str, python_path: &[&str]) -> Result<[u8; 32]> {
-    fn update_tree(hasher: &mut Sha256, root: &Path, path: &Path) -> Result<()> {
+/// it points to. The `output` component is not an input, so a component that
+/// an earlier build wrote into a Python path entry does not change the digest.
+fn build_digest(
+    component: &[u8],
+    app_name: &str,
+    python_path: &[&str],
+    output: &Path,
+) -> Result<[u8; 32]> {
+    fn update_tree(
+        hasher: &mut Sha256,
+        root: &Path,
+        path: &Path,
+        output: Option<&Path>,
+    ) -> Result<()> {
+        if Some(path) == output {
+            return Ok(());
+        }
         let relative = path
             .strip_prefix(root)?
             .to_string_lossy()
@@ -1438,7 +1452,7 @@ fn build_digest(component: &[u8], app_name: &str, python_path: &[&str]) -> Resul
                 .collect::<std::io::Result<Vec<_>>>()?;
             entries.sort();
             for entry in entries {
-                update_tree(hasher, root, &entry)?;
+                update_tree(hasher, root, &entry, output)?;
             }
         } else {
             let content = fs::read(path)?;
@@ -1449,6 +1463,21 @@ fn build_digest(component: &[u8], app_name: &str, python_path: &[&str]) -> Resul
         Ok(())
     }
 
+    // The output need not exist yet, so only its directory is resolved.
+    let output = match (output.parent(), output.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            fs::canonicalize(parent)
+                .ok()
+                .map(|parent| parent.join(name))
+        }
+        _ => None,
+    };
+
     let mut hasher = Sha256::new();
     hasher.update(Sha256::digest(component));
     hasher.update(app_name.as_bytes());
@@ -1456,7 +1485,7 @@ fn build_digest(component: &[u8], app_name: &str, python_path: &[&str]) -> Resul
     for (index, entry) in python_path.iter().enumerate() {
         hasher.update((index as u64).to_le_bytes());
         let root = fs::canonicalize(entry)?;
-        update_tree(&mut hasher, &root, &root)?;
+        update_tree(&mut hasher, &root, &root, output.as_deref())?;
     }
     Ok(hasher.finalize().into())
 }

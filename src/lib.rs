@@ -1412,7 +1412,8 @@ async fn initialize(
 /// Pre-initializes `component` according to `plan` with the caller's store
 /// and linker, and returns the initialized component.
 ///
-/// The store's engine must enable the component model and its async support.
+/// The store's engine must enable the component model, its async support and
+/// its `map` type, as [`default_engine`] does.
 /// The store must provide the WASI context that `plan` describes, and the
 /// linker must provide WASIp2 and the plan's stubs; see [`InitPlan`] and
 /// [`add_trapping_stubs`].

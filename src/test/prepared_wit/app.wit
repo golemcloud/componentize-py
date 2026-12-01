@@ -1,0 +1,22 @@
+package test:prepared;
+
+interface host {
+    resource accumulator {
+        constructor(start: u32);
+        add: func(n: u32) -> u32;
+    }
+    triple: async func(n: u32) -> u32;
+}
+
+interface guest {
+    resource counter {
+        constructor(start: u32);
+        bump: func(n: u32) -> u32;
+    }
+    compute: async func(n: u32) -> u32;
+}
+
+world app {
+    import host;
+    export guest;
+}

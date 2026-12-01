@@ -2198,3 +2198,177 @@ class ResourceAggregates(_AggregatesBase, exports.ResourceAggregates):
 
     Ok(())
 }
+
+/// The route of a host that owns initialization: prepare the assets, write and
+/// read them, assemble an application, pre-initialize it with the caller's
+/// engine, store and linker, then call it. The world imports and exports a
+/// resource and an async function, so their handles and signatures pass through
+/// the persisted assets.
+mod prepared_route {
+    use {
+        super::{Ctx, DELAY},
+        anyhow::Result,
+        std::collections::HashMap,
+        wasmtime::{
+            Store,
+            component::{Accessor, Component, HasSelf, Linker, Resource, ResourceTable},
+        },
+        wasmtime_wasi::{FsPerms, WasiCtxBuilder, WasiView},
+    };
+
+    const WIT: &str = include_str!("prepared_wit/app.wit");
+
+    const APP: &str = r#"
+from wit.imports.test.prepared import host
+from wit.exports.test.prepared import guest, Guest
+
+class Counter(guest.Counter):
+    def __init__(self, start: int) -> None:
+        self.accumulator = host.Accumulator(start)
+
+    def bump(self, n: int) -> int:
+        return self.accumulator.add(n) + 1000
+
+@guest.guest
+class GuestImpl(Guest):
+    counter = Counter
+
+    async def compute(self, n: int) -> int:
+        return (await host.triple(n)) + 7
+"#;
+
+    wasmtime::component::bindgen!({
+        path: "src/test/prepared_wit",
+        world: "app",
+        imports: { default: async | trappable },
+        exports: { default: async },
+        with: { "test:prepared/host.accumulator": Accumulator },
+    });
+
+    pub struct Accumulator(u32);
+
+    impl test::prepared::host::HostAccumulator for Ctx {
+        async fn new(&mut self, start: u32) -> wasmtime::Result<Resource<Accumulator>> {
+            Ok(self.ctx().table.push(Accumulator(start))?)
+        }
+
+        async fn add(&mut self, this: Resource<Accumulator>, n: u32) -> wasmtime::Result<u32> {
+            let accumulator = self.ctx().table.get_mut(&this)?;
+            accumulator.0 += n;
+            Ok(accumulator.0)
+        }
+
+        async fn drop(&mut self, this: Resource<Accumulator>) -> wasmtime::Result<()> {
+            Ok(self.ctx().table.delete(this).map(|_| ())?)
+        }
+    }
+
+    impl test::prepared::host::Host for Ctx {}
+
+    impl<T> test::prepared::host::HostWithStore<T> for HasSelf<Ctx> {
+        async fn triple(_: &Accessor<T, Self>, n: u32) -> wasmtime::Result<u32> {
+            tokio::time::sleep(DELAY).await;
+            Ok(n * 3)
+        }
+    }
+
+    #[test]
+    fn caller_owned_initialization() -> Result<()> {
+        let tempdir = tempfile::tempdir()?;
+        let dir = tempdir.path();
+        std::fs::write(dir.join("app.wit"), WIT)?;
+        let runtime = tokio::runtime::Runtime::new()?;
+
+        let prepared = runtime.block_on(
+            crate::prepared::BindingsPreparer {
+                wit_paths: &[&dir.join("app.wit")],
+                worlds: &["test:prepared/app"],
+                features: &[],
+                all_features: false,
+                bindings_module: None,
+                import_interface_names: &HashMap::new(),
+                export_interface_names: &HashMap::new(),
+                intersect_world: None,
+                registry_config: None,
+                default_registries: true,
+            }
+            .prepare(),
+        )?;
+        prepared.write(&dir.join("prepared"))?;
+        let prepared = crate::prepared::Prepared::read(&dir.join("prepared"))?;
+
+        let app = dir.join("app");
+        std::fs::create_dir_all(&app)?;
+        std::fs::write(app.join("app.py"), APP)?;
+        let assembly = crate::prepared::Assembler {
+            prepared: &prepared,
+            app_name: "app",
+            python_path: &[("app", &app)],
+            stack_size: None,
+        }
+        .assemble()?;
+
+        // The caller builds the WASI context that the plan describes, and
+        // stubs the world's imports, which initialization must not call.
+        let plan = &assembly.plan;
+        let mut wasi = WasiCtxBuilder::new();
+        wasi.inherit_stdout().inherit_stderr();
+        for (key, value) in &plan.env {
+            wasi.env(key, value);
+        }
+        for preopen in &plan.preopens {
+            wasi.preopened_dir(&preopen.host, &preopen.guest, FsPerms::ReadWrite)?;
+        }
+        let mut linker = Linker::<Ctx>::new(&super::super::ENGINE);
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+        crate::add_trapping_stubs(&mut linker, &plan.stubs)?;
+        let store = Store::new(
+            &super::super::ENGINE,
+            Ctx {
+                wasi: wasi.build(),
+                table: ResourceTable::new(),
+            },
+        );
+        let initialized = runtime.block_on(assembly.initialize(store, linker))?;
+
+        let mut linker = Linker::<Ctx>::new(&super::super::ENGINE);
+        wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+        App::add_to_linker::<_, HasSelf<_>>(&mut linker, |ctx| ctx)?;
+        let mut store = Store::new(
+            &super::super::ENGINE,
+            Ctx {
+                wasi: WasiCtxBuilder::new()
+                    .inherit_stdout()
+                    .inherit_stderr()
+                    .build(),
+                table: ResourceTable::new(),
+            },
+        );
+        runtime.block_on(async {
+            let component = Component::new(&super::super::ENGINE, &initialized)?;
+            let world = App::instantiate_async(&mut store, &component, &linker).await?;
+            let guest = world.test_prepared_guest();
+            let counter = guest.counter();
+
+            let first = counter.call_constructor(&mut store, 5).await?;
+            let second = counter.call_constructor(&mut store, 100).await?;
+            assert_eq!(1000 + 5 + 3, counter.call_bump(&mut store, first, 3).await?);
+            assert_eq!(
+                1000 + 100 + 1,
+                counter.call_bump(&mut store, second, 1).await?
+            );
+            assert_eq!(
+                1000 + 5 + 3 + 4,
+                counter.call_bump(&mut store, first, 4).await?
+            );
+            first.resource_drop_async(&mut store).await?;
+            second.resource_drop_async(&mut store).await?;
+
+            let computed = store
+                .run_concurrent(async |store| guest.call_compute(store, 10).await)
+                .await??;
+            assert_eq!(10 * 3 + 7, computed);
+            Ok(())
+        })
+    }
+}

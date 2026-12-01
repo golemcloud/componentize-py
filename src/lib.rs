@@ -514,7 +514,7 @@ impl ComponentGenerator<'_> {
         )?;
 
         let stubbed_component = if self.stub_wasi {
-            stubwasi::link_stub_modules(bound.libraries)?
+            stubwasi::link_stub_modules(bound.libraries, self.stack_size)?
         } else {
             None
         };
@@ -551,6 +551,7 @@ impl ComponentGenerator<'_> {
                 &component,
                 self.app_name,
                 &bound.python_path.iter().map(Path::new).collect::<Vec<_>>(),
+                Some(self.output_path),
             )?,
         );
 
@@ -1205,12 +1206,15 @@ impl BuildEntropy {
     /// Derives the entropy from the linked component, the application name
     /// and the files of the application's Python path entries, so that
     /// applications built from the same prepared assets get different values.
+    /// `output`, the path that the build writes the component to, is not an
+    /// input even when it is in a Python path entry.
     pub fn for_inputs(
         component: &[u8],
         app_name: &str,
         python_path: &[impl AsRef<Path>],
+        output: Option<&Path>,
     ) -> Result<Self> {
-        let digest = build_digest(component, app_name, python_path)?;
+        let digest = build_digest(component, app_name, python_path, output)?;
         Ok(Self {
             hash_seed: u32::from_le_bytes(digest[..4].try_into().unwrap()),
             random_bytes: (0u32..1024)
@@ -1604,13 +1608,23 @@ fn is_wasip2_cli(interface_name: &str) -> bool {
 /// Returns the SHA-256 of the linked component, the application name and the
 /// relative path and content of every file in each Python path entry, in
 /// sorted order. A symbolic link counts as its target path, not as the content
-/// it points to.
+/// it points to. The `output` component is not an input, so a component that
+/// an earlier build wrote into a Python path entry does not change the digest.
 fn build_digest(
     component: &[u8],
     app_name: &str,
     python_path: &[impl AsRef<Path>],
+    output: Option<&Path>,
 ) -> Result<[u8; 32]> {
-    fn update_tree(hasher: &mut Sha256, root: &Path, path: &Path) -> Result<()> {
+    fn update_tree(
+        hasher: &mut Sha256,
+        root: &Path,
+        path: &Path,
+        output: Option<&Path>,
+    ) -> Result<()> {
+        if Some(path) == output {
+            return Ok(());
+        }
         let relative = path
             .strip_prefix(root)?
             .to_string_lossy()
@@ -1629,7 +1643,7 @@ fn build_digest(
                 .collect::<std::io::Result<Vec<_>>>()?;
             entries.sort();
             for entry in entries {
-                update_tree(hasher, root, &entry)?;
+                update_tree(hasher, root, &entry, output)?;
             }
         } else {
             let content = fs::read(path)?;
@@ -1640,6 +1654,21 @@ fn build_digest(
         Ok(())
     }
 
+    // The output need not exist yet, so only its directory is resolved.
+    let output = match output.and_then(|output| Some((output.parent()?, output.file_name()?))) {
+        Some((parent, name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            fs::canonicalize(parent)
+                .ok()
+                .map(|parent| parent.join(name))
+        }
+        _ => None,
+    };
+
     let mut hasher = Sha256::new();
     hasher.update(Sha256::digest(component));
     hasher.update(app_name.as_bytes());
@@ -1647,7 +1676,7 @@ fn build_digest(
     for (index, entry) in python_path.iter().enumerate() {
         hasher.update((index as u64).to_le_bytes());
         let root = fs::canonicalize(entry.as_ref())?;
-        update_tree(&mut hasher, &root, &root)?;
+        update_tree(&mut hasher, &root, &root, output.as_deref())?;
     }
     Ok(hasher.finalize().into())
 }

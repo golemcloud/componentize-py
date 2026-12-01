@@ -470,6 +470,7 @@ impl Assembler<'_> {
                     .iter()
                     .map(|&(_, path)| path)
                     .collect::<Vec<_>>(),
+                None,
             )?,
         );
 

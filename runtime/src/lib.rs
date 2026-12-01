@@ -192,13 +192,18 @@ fn call_import<'a>(
         .import_func(usize::try_from(index).unwrap());
 
     // Reject a value that does not match its WIT type before anything is
-    // lowered, so the host sees no call.
-    for (position, (ty, value)) in func.params().zip(&params).enumerate() {
-        let mut path = format!("argument {position} of `{}`", func.name());
-        check::check(py, ty, value, &mut path)?;
-    }
+    // lowered, so the host sees no call. Lowering reads the checked values.
+    let params = func
+        .params()
+        .zip(&params)
+        .enumerate()
+        .map(|(position, (ty, value))| {
+            let mut path = format!("argument {position} of `{}`", func.name());
+            check::check(py, ty, value, &mut path).map(Bound::unbind)
+        })
+        .collect::<PyResult<Vec<_>>>()?;
 
-    let mut call = MyCall::new(params.into_iter().rev().map(|v| v.unbind()).collect());
+    let mut call = MyCall::new(params.into_iter().rev().collect());
     Ok(if func.is_async() {
         #[cfg(feature = "async")]
         {
@@ -243,12 +248,21 @@ fn call_import<'a>(
     .into_bound(py))
 }
 
-/// Traps with a diagnostic when an export's result does not match its WIT
-/// type. The handler already ran, so there is no Python caller to raise to.
-fn check_export_result(py: Python<'_>, func: ExportFunction, result: Option<&Py<PyAny>>) {
-    if let (Some(ty), Some(result)) = (func.result(), result) {
-        let mut path = format!("result of `{}`", func.name());
-        if let Err(error) = check::check(py, ty, result.bind(py), &mut path) {
+/// Returns the checked value to lower for an export's result, and traps with a
+/// diagnostic when the result does not match its WIT type. The handler already
+/// ran, so there is no Python caller to raise to.
+fn check_export_result(
+    py: Python<'_>,
+    func: ExportFunction,
+    result: Option<Py<PyAny>>,
+) -> Option<Py<PyAny>> {
+    let (Some(ty), Some(result)) = (func.result(), &result) else {
+        return result;
+    };
+    let mut path = format!("result of `{}`", func.name());
+    match check::check(py, ty, result.bind(py), &mut path) {
+        Ok(checked) => Some(checked.unbind()),
+        Err(error) => {
             let message = error.to_string();
             error.print(py);
             panic!("invalid export result: {message}")
@@ -525,7 +539,9 @@ mod async_ {
             release_borrows(py, *unsafe { Box::from_raw(borrows as *mut Vec<Borrow>) });
         }
 
-        check_export_result(py, func, results.first());
+        let results = check_export_result(py, func, results.into_iter().next())
+            .into_iter()
+            .collect();
 
         let mut call = MyCall::new(results);
         func.call_task_return(&mut call);
@@ -1337,7 +1353,7 @@ impl MyInterpreter {
                     }
                 };
 
-                check_export_result(py, func, result.as_ref());
+                let result = check_export_result(py, func, result);
 
                 if let Some(result) = result {
                     cx.stack.push(result);

@@ -1066,6 +1066,8 @@ fn componentize_app(
     worlds: &[&str],
     module_worlds: &[(&str, &[&str])],
     app: &str,
+    stub_wasi: bool,
+    stack_size: Option<u32>,
 ) -> Result<()> {
     std::fs::write(tempdir.join("app.wit"), app_wit)?;
     std::fs::write(tempdir.join("app.py"), app)?;
@@ -1084,8 +1086,8 @@ fn componentize_app(
             app_name: "app",
             output_path: &tempdir.join("app.wasm"),
             add_to_linker: None,
-            stub_wasi: false,
-            stack_size: None,
+            stub_wasi,
+            stack_size,
             import_interface_names: &std::collections::HashMap::new(),
             export_interface_names: &std::collections::HashMap::new(),
             intersect_world: None,
@@ -1094,6 +1096,94 @@ fn componentize_app(
         }
         .generate(),
     )
+}
+
+/// Builds `app` for a world that exports `f: func() -> string` into
+/// `dir/app.wasm`, with `dir` as the Python path and `--stub-wasi`, and returns
+/// what `f` returns.
+fn build_stubbed_and_call(
+    dir: &std::path::Path,
+    app: &str,
+    stack_size: Option<u32>,
+) -> Result<String> {
+    componentize_app(
+        dir,
+        "package test:stub;\nworld stub { export f: func() -> string; }\n",
+        &["test:stub/stub"],
+        &[],
+        app,
+        true,
+        stack_size,
+    )?;
+
+    let runtime = tokio::runtime::Runtime::new()?;
+    let component =
+        wasmtime::component::Component::new(&super::ENGINE, std::fs::read(dir.join("app.wasm"))?)?;
+    let mut store = Store::new(
+        &super::ENGINE,
+        Ctx {
+            wasi: WasiCtxBuilder::new().build(),
+            table: wasmtime::component::ResourceTable::new(),
+        },
+    );
+    // The stubbed component imports no WASI.
+    let instance = runtime
+        .block_on(Linker::<Ctx>::new(&super::ENGINE).instantiate_async(&mut store, &component))?;
+    let f = instance.get_typed_func::<(), (String,)>(&mut store, "f")?;
+    let (value,) = runtime.block_on(f.call_async(&mut store, ()))?;
+    Ok(value)
+}
+
+/// `--stub-wasi` links a second component and copies the memory of the
+/// pre-initialized one into it, so both must place the libraries' data after a
+/// stack of the same size. The default stack size is the control.
+#[test]
+fn stub_wasi_keeps_the_stack_size() -> Result<()> {
+    let app = r#"
+import wit
+
+VALUE = "-".join(str(n * n) for n in range(5))
+
+@wit.guest
+class Stub(wit.WorldExports):
+    def f(self) -> str:
+        return f"{VALUE}/{len(VALUE)}"
+"#;
+    for stack_size in [None, Some(2 * 1024 * 1024)] {
+        let tempdir = tempfile::tempdir()?;
+        assert_eq!(
+            "0-1-4-9-16/10",
+            build_stubbed_and_call(tempdir.path(), app, stack_size)?,
+            "stack size {stack_size:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The build's entropy comes from its inputs. The component that the previous
+/// build wrote into a Python path entry is not an input, while another source
+/// file is.
+#[test]
+fn output_in_the_python_path_is_not_a_build_input() -> Result<()> {
+    let app = r#"
+import os
+import wit
+
+VALUE = os.urandom(16).hex()
+
+@wit.guest
+class Stub(wit.WorldExports):
+    def f(self) -> str:
+        return VALUE
+"#;
+    let tempdir = tempfile::tempdir()?;
+    let first = build_stubbed_and_call(tempdir.path(), app, None)?;
+    assert!(tempdir.path().join("app.wasm").exists());
+    assert_eq!(first, build_stubbed_and_call(tempdir.path(), app, None)?);
+
+    std::fs::write(tempdir.path().join("other.py"), "")?;
+    assert_ne!(first, build_stubbed_and_call(tempdir.path(), app, None)?);
+    Ok(())
 }
 
 /// Config-owned worlds only, so there is no synthesized module and no single
@@ -1133,6 +1223,8 @@ class OtherWorld(other.WorldExports):
         return "g"
 {HELPER_MODULE_ASSERTIONS}"#
         ),
+        false,
+        None,
     )
 }
 
@@ -1162,6 +1254,8 @@ class DummyWorld(wit.WorldExports):
         return "f"
 {HELPER_MODULE_ASSERTIONS}"#
         ),
+        false,
+        None,
     )
 }
 
@@ -1216,6 +1310,8 @@ class Plain(root_exports.Plain):
     def f(self) -> int:
         return 1
 "#,
+        false,
+        None,
     )
 }
 
@@ -1249,7 +1345,19 @@ fn filesystem() -> Result<()> {
 #[test]
 fn lower_numbers() -> Result<()> {
     TESTER.test(|world, store, runtime| {
-        assert_eq!(40 + 2, runtime.block_on(world.call_lower_numbers(store))?);
+        // `foo` adds 2; the imported float's constructor adds 1 and `get` adds 3.
+        assert_eq!(
+            (40 + 2) + (100 + 1 + 3),
+            runtime.block_on(world.call_lower_numbers(store))?
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn lower_record() -> Result<()> {
+    TESTER.test(|world, store, runtime| {
+        assert_eq!(40, runtime.block_on(world.call_lower_record(store))?.id);
         Ok(())
     })
 }

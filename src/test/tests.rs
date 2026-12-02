@@ -1105,9 +1105,9 @@ fn componentize_app(
 /// what `f` returns.
 fn build_stubbed_and_call(
     dir: &std::path::Path,
-    output: &str,
     app: &str,
     stack_size: Option<u32>,
+    output: &str,
 ) -> Result<String> {
     componentize_app(
         dir,
@@ -1157,7 +1157,7 @@ class Stub(wit.WorldExports):
         let tempdir = tempfile::tempdir()?;
         assert_eq!(
             "0-1-4-9-16/10",
-            build_stubbed_and_call(tempdir.path(), "app.wasm", app, stack_size)?,
+            build_stubbed_and_call(tempdir.path(), app, stack_size, "app.wasm")?,
             "stack size {stack_size:?}"
         );
     }
@@ -1181,25 +1181,25 @@ class Stub(wit.WorldExports):
         return VALUE
 "#;
     let tempdir = tempfile::tempdir()?;
-    let first = build_stubbed_and_call(tempdir.path(), "app.wasm", app, None)?;
+    let first = build_stubbed_and_call(tempdir.path(), app, None, "app.wasm")?;
     assert!(tempdir.path().join("app.wasm").exists());
     assert_eq!(
         first,
-        build_stubbed_and_call(tempdir.path(), "app.wasm", app, None)?
+        build_stubbed_and_call(tempdir.path(), app, None, "app.wasm")?
     );
 
     std::fs::write(tempdir.path().join("other.py"), "")?;
     assert_ne!(
         first,
-        build_stubbed_and_call(tempdir.path(), "app.wasm", app, None)?
+        build_stubbed_and_call(tempdir.path(), app, None, "app.wasm")?
     );
 
     let tempdir = tempfile::tempdir()?;
-    let first = build_stubbed_and_call(tempdir.path(), "dist/app.wasm", app, None)?;
+    let first = build_stubbed_and_call(tempdir.path(), app, None, "dist/app.wasm")?;
     assert!(tempdir.path().join("dist/app.wasm").exists());
     assert_eq!(
         first,
-        build_stubbed_and_call(tempdir.path(), "dist/app.wasm", app, None)?
+        build_stubbed_and_call(tempdir.path(), app, None, "dist/app.wasm")?
     );
     Ok(())
 }

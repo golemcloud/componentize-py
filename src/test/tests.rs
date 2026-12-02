@@ -1060,6 +1060,7 @@ bindings = "wit"
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 fn componentize_app(
     tempdir: &std::path::Path,
     app_wit: &str,
@@ -1068,6 +1069,7 @@ fn componentize_app(
     app: &str,
     stub_wasi: bool,
     stack_size: Option<u32>,
+    output: &str,
 ) -> Result<()> {
     std::fs::write(tempdir.join("app.wit"), app_wit)?;
     std::fs::write(tempdir.join("app.py"), app)?;
@@ -1084,7 +1086,7 @@ fn componentize_app(
                 .ok_or_else(|| anyhow!("unable to parse temporary directory path as UTF-8"))?],
             module_worlds,
             app_name: "app",
-            output_path: &tempdir.join("app.wasm"),
+            output_path: &tempdir.join(output),
             add_to_linker: None,
             stub_wasi,
             stack_size,
@@ -1099,10 +1101,11 @@ fn componentize_app(
 }
 
 /// Builds `app` for a world that exports `f: func() -> string` into
-/// `dir/app.wasm`, with `dir` as the Python path and `--stub-wasi`, and returns
+/// `dir/output`, with `dir` as the Python path and `--stub-wasi`, and returns
 /// what `f` returns.
 fn build_stubbed_and_call(
     dir: &std::path::Path,
+    output: &str,
     app: &str,
     stack_size: Option<u32>,
 ) -> Result<String> {
@@ -1114,11 +1117,12 @@ fn build_stubbed_and_call(
         app,
         true,
         stack_size,
+        output,
     )?;
 
     let runtime = tokio::runtime::Runtime::new()?;
     let component =
-        wasmtime::component::Component::new(&super::ENGINE, std::fs::read(dir.join("app.wasm"))?)?;
+        wasmtime::component::Component::new(&super::ENGINE, std::fs::read(dir.join(output))?)?;
     let mut store = Store::new(
         &super::ENGINE,
         Ctx {
@@ -1153,7 +1157,7 @@ class Stub(wit.WorldExports):
         let tempdir = tempfile::tempdir()?;
         assert_eq!(
             "0-1-4-9-16/10",
-            build_stubbed_and_call(tempdir.path(), app, stack_size)?,
+            build_stubbed_and_call(tempdir.path(), "app.wasm", app, stack_size)?,
             "stack size {stack_size:?}"
         );
     }
@@ -1161,8 +1165,8 @@ class Stub(wit.WorldExports):
 }
 
 /// The build's entropy comes from its inputs. The component that the previous
-/// build wrote into a Python path entry is not an input, while another source
-/// file is.
+/// build wrote into a Python path entry is not an input, nor is the directory
+/// that a build created for it, while another source file is.
 #[test]
 fn output_in_the_python_path_is_not_a_build_input() -> Result<()> {
     let app = r#"
@@ -1177,12 +1181,26 @@ class Stub(wit.WorldExports):
         return VALUE
 "#;
     let tempdir = tempfile::tempdir()?;
-    let first = build_stubbed_and_call(tempdir.path(), app, None)?;
+    let first = build_stubbed_and_call(tempdir.path(), "app.wasm", app, None)?;
     assert!(tempdir.path().join("app.wasm").exists());
-    assert_eq!(first, build_stubbed_and_call(tempdir.path(), app, None)?);
+    assert_eq!(
+        first,
+        build_stubbed_and_call(tempdir.path(), "app.wasm", app, None)?
+    );
 
     std::fs::write(tempdir.path().join("other.py"), "")?;
-    assert_ne!(first, build_stubbed_and_call(tempdir.path(), app, None)?);
+    assert_ne!(
+        first,
+        build_stubbed_and_call(tempdir.path(), "app.wasm", app, None)?
+    );
+
+    let tempdir = tempfile::tempdir()?;
+    let first = build_stubbed_and_call(tempdir.path(), "dist/app.wasm", app, None)?;
+    assert!(tempdir.path().join("dist/app.wasm").exists());
+    assert_eq!(
+        first,
+        build_stubbed_and_call(tempdir.path(), "dist/app.wasm", app, None)?
+    );
     Ok(())
 }
 
@@ -1225,6 +1243,7 @@ class OtherWorld(other.WorldExports):
         ),
         false,
         None,
+        "app.wasm",
     )
 }
 
@@ -1256,6 +1275,7 @@ class DummyWorld(wit.WorldExports):
         ),
         false,
         None,
+        "app.wasm",
     )
 }
 
@@ -1312,6 +1332,7 @@ class Plain(root_exports.Plain):
 "#,
         false,
         None,
+        "app.wasm",
     )
 }
 

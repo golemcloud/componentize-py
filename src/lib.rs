@@ -883,6 +883,12 @@ impl ComponentGenerator<'_> {
         let stdout = MemoryOutputPipe::new(10000);
         let stderr = MemoryOutputPipe::new(10000);
 
+        // The output's directory is created before the digest, so that a build
+        // that creates it does not change the next build's digest.
+        if let Some(parent) = self.output_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
         // Pre-initialization saves everything the application computes into
         // the component, so derive its hash seed and random bytes from the
         // linked component and the application's sources instead of from host
@@ -1105,10 +1111,6 @@ impl ComponentGenerator<'_> {
             )
         })?;
 
-        // Checks if the output directory exists, and creates it if it doesn't.
-        if let Some(parent) = self.output_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         fs::write(self.output_path, component)?;
 
         Ok(())

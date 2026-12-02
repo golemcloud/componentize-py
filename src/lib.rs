@@ -1292,6 +1292,7 @@ impl InitPlan {
             entropy,
         }
     }
+
     /// Returns a WASI context builder with the plan's environment variables,
     /// preopens and entropy, and the build clocks.  The caller sets stdin,
     /// stdout and stderr, and may add environment variables.

@@ -540,6 +540,12 @@ impl ComponentGenerator<'_> {
             }
         }
 
+        // The output's directory is created before the digest, so that a build
+        // that creates it does not change the next build's digest.
+        if let Some(parent) = self.output_path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+
         let plan = InitPlan::new(
             self.app_name,
             bound.symbols,
@@ -571,10 +577,6 @@ impl ComponentGenerator<'_> {
             std::mem::forget(bound.world_dir_mounts);
         }
 
-        // Checks if the output directory exists, and creates it if it doesn't.
-        if let Some(parent) = self.output_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         fs::write(self.output_path, component)?;
 
         Ok(())

@@ -14,6 +14,7 @@ interface guest {
         bump: func(n: u32) -> u32;
     }
     compute: async func(n: u32) -> u32;
+    captured: func() -> string;
 }
 
 world app {

@@ -2224,7 +2224,8 @@ class ResourceAggregates(_AggregatesBase, exports.ResourceAggregates):
 /// read them, assemble an application, pre-initialize it with the caller's
 /// engine, store and linker, then call it. The world imports and exports a
 /// resource and an async function, so their handles and signatures pass through
-/// the persisted assets.
+/// the persisted assets. The application saves values from the WASI context, so
+/// the caller's context must match the default initializer's.
 mod prepared_route {
     use {
         super::{Ctx, DELAY},
@@ -2234,14 +2235,20 @@ mod prepared_route {
             Store,
             component::{Accessor, Component, HasSelf, Linker, Resource, ResourceTable},
         },
-        wasmtime_wasi::{FsPerms, WasiCtxBuilder, WasiView},
+        wasmtime_wasi::{WasiCtxBuilder, WasiView},
     };
 
     const WIT: &str = include_str!("prepared_wit/app.wit");
 
     const APP: &str = r#"
+import os
+import time
+
 from wit.imports.test.prepared import host
 from wit.exports.test.prepared import guest, Guest
+
+# Values from the WASI context of initialization, which the component saves.
+CAPTURED = f"{os.urandom(8).hex()} {time.time()!r} {time.monotonic()!r}"
 
 class Counter(guest.Counter):
     def __init__(self, start: int) -> None:
@@ -2256,6 +2263,9 @@ class GuestImpl(Guest):
 
     async def compute(self, n: int) -> int:
         return (await host.triple(n)) + 7
+
+    def captured(self) -> str:
+        return CAPTURED
 "#;
 
     wasmtime::component::bindgen!({
@@ -2332,14 +2342,8 @@ class GuestImpl(Guest):
         // The caller builds the WASI context that the plan describes, and
         // stubs the world's imports, which initialization must not call.
         let plan = &assembly.plan;
-        let mut wasi = WasiCtxBuilder::new();
+        let mut wasi = plan.wasi_builder()?;
         wasi.inherit_stdout().inherit_stderr();
-        for (key, value) in &plan.env {
-            wasi.env(key, value);
-        }
-        for preopen in &plan.preopens {
-            wasi.preopened_dir(&preopen.host, &preopen.guest, FsPerms::ReadWrite)?;
-        }
         let mut linker = Linker::<Ctx>::new(&super::super::ENGINE);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
         crate::add_trapping_stubs(&mut linker, &plan.stubs)?;
@@ -2351,20 +2355,24 @@ class GuestImpl(Guest):
             },
         );
         let initialized = runtime.block_on(assembly.initialize(store, linker))?;
+        let by_default = runtime.block_on(assembly.initialize_default())?;
 
         let mut linker = Linker::<Ctx>::new(&super::super::ENGINE);
         wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
         App::add_to_linker::<_, HasSelf<_>>(&mut linker, |ctx| ctx)?;
-        let mut store = Store::new(
-            &super::super::ENGINE,
-            Ctx {
-                wasi: WasiCtxBuilder::new()
-                    .inherit_stdout()
-                    .inherit_stderr()
-                    .build(),
-                table: ResourceTable::new(),
-            },
-        );
+        let new_store = || {
+            Store::new(
+                &super::super::ENGINE,
+                Ctx {
+                    wasi: WasiCtxBuilder::new()
+                        .inherit_stdout()
+                        .inherit_stderr()
+                        .build(),
+                    table: ResourceTable::new(),
+                },
+            )
+        };
+        let mut store = new_store();
         runtime.block_on(async {
             let component = Component::new(&super::super::ENGINE, &initialized)?;
             let world = App::instantiate_async(&mut store, &component, &linker).await?;
@@ -2389,6 +2397,23 @@ class GuestImpl(Guest):
                 .run_concurrent(async |store| guest.call_compute(store, 10).await)
                 .await??;
             assert_eq!(10 * 3 + 7, computed);
+
+            // The build clocks start at the Unix epoch, where the host's
+            // clock gives the current time, and the caller's WASI context
+            // gives the same random bytes and times as the default one.
+            let captured = guest.call_captured(&mut store).await?;
+            let time = captured.split(' ').nth(1).unwrap().parse::<f64>()?;
+            assert!(time < 1.0, "{captured}");
+            let mut store = new_store();
+            let component = Component::new(&super::super::ENGINE, &by_default)?;
+            let world = App::instantiate_async(&mut store, &component, &linker).await?;
+            assert_eq!(
+                captured,
+                world
+                    .test_prepared_guest()
+                    .call_captured(&mut store)
+                    .await?
+            );
             Ok(())
         })
     }

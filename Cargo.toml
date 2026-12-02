@@ -29,7 +29,7 @@ embedded-runtime = [
     "dep:semver",
     "dep:tokio",
     "dep:wasm-pkg-client",
-    "dep:wasmtime-wasi",
+    "wasmtime-wasi/default",
     "dep:wit-bindgen-core",
     "dep:wit-dylib",
     "dep:wit-parser",
@@ -55,7 +55,7 @@ pyo3 = { version = "0.28.3", features = [
     "extension-module",
 ], optional = true }
 wasmtime = "50.0.1"
-wasmtime-wasi = { version = "50.0.1", features = [ "p3" ], optional = true }
+wasmtime-wasi = { version = "50.0.1", default-features = false, features = [ "p2" ] }
 wasm-pkg-client = { version = "0.16.1", optional = true }
 once_cell = { version = "1.20.2", optional = true }
 component-init-transform = "0.3.1"

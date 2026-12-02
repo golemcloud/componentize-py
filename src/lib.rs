@@ -41,9 +41,11 @@ use {
     },
 };
 
+use wasmtime_wasi::{Deterministic, FsPerms, WasiCtxBuilder};
+
 #[cfg(feature = "embedded-runtime")]
 use wasmtime_wasi::{
-    Deterministic, FsPerms, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView,
+    WasiCtx, WasiCtxView, WasiView,
     p2::pipe::{MemoryInputPipe, MemoryOutputPipe},
 };
 
@@ -99,18 +101,15 @@ impl WasiView for Ctx {
 /// advances one microsecond each time it is read, so nothing the application
 /// saves depends on when it was built, and code waiting for time to pass still
 /// finishes.
-#[cfg(feature = "embedded-runtime")]
 #[derive(Default)]
 struct BuildClock(std::sync::atomic::AtomicU64);
 
-#[cfg(feature = "embedded-runtime")]
 impl BuildClock {
     fn tick(&self) -> u64 {
         self.0.fetch_add(1000, std::sync::atomic::Ordering::Relaxed)
     }
 }
 
-#[cfg(feature = "embedded-runtime")]
 impl wasmtime_wasi::HostWallClock for BuildClock {
     fn resolution(&self) -> std::time::Duration {
         std::time::Duration::from_micros(1)
@@ -121,7 +120,6 @@ impl wasmtime_wasi::HostWallClock for BuildClock {
     }
 }
 
-#[cfg(feature = "embedded-runtime")]
 impl wasmtime_wasi::HostMonotonicClock for BuildClock {
     fn resolution(&self) -> u64 {
         1000
@@ -1237,9 +1235,10 @@ impl BuildEntropy {
 /// An initializer instantiates the instrumented component with WASIp2, these
 /// environment variables and preopens, the entropy in `entropy`, wall and
 /// monotonic clocks that start at zero and advance one microsecond per read,
-/// an empty stdin, and a trapping stub for each entry of `stubs`.  It then
-/// calls `componentize-py:init/exports#init` with `app_name`, `symbols` and
-/// `stub_wasi`.
+/// an empty stdin, and a trapping stub for each entry of `stubs`;
+/// [`InitPlan::wasi_builder`] configures all but the stdin and the stubs.  It
+/// then calls `componentize-py:init/exports#init` with `app_name`, `symbols`
+/// and `stub_wasi`.
 #[derive(Clone, Debug)]
 pub struct InitPlan {
     pub app_name: String,
@@ -1292,6 +1291,25 @@ impl InitPlan {
             preopens,
             entropy,
         }
+    }
+    /// Returns a WASI context builder with the plan's environment variables,
+    /// preopens and entropy, and the build clocks.  The caller sets stdin,
+    /// stdout and stderr, and may add environment variables.
+    pub fn wasi_builder(&self) -> Result<WasiCtxBuilder> {
+        let mut wasi = WasiCtxBuilder::new();
+        wasi.secure_random(Deterministic::new(self.entropy.random_bytes.clone()))
+            .insecure_random(Deterministic::new(self.entropy.random_bytes.clone()))
+            .insecure_random_seed(self.entropy.insecure_seed)
+            .wall_clock(BuildClock::default())
+            .monotonic_clock(BuildClock::default());
+        for (key, value) in &self.env {
+            wasi.env(key, value);
+        }
+        for preopen in &self.preopens {
+            wasi.preopened_dir(&preopen.host, &preopen.guest, FsPerms::ReadWrite)
+                .map_err(|error| Error::from(error).context(preopen.host.display().to_string()))?;
+        }
+        Ok(wasi)
     }
 }
 
@@ -1367,22 +1385,12 @@ async fn initialize(
     let stdout = MemoryOutputPipe::new(10000);
     let stderr = MemoryOutputPipe::new(10000);
 
-    let mut wasi = WasiCtxBuilder::new();
-    wasi.secure_random(Deterministic::new(plan.entropy.random_bytes.clone()))
-        .insecure_random(Deterministic::new(plan.entropy.random_bytes.clone()))
-        .insecure_random_seed(plan.entropy.insecure_seed)
-        .wall_clock(BuildClock::default())
-        .monotonic_clock(BuildClock::default())
+    let wasi = plan
+        .wasi_builder()?
         .stdin(MemoryInputPipe::new(Bytes::new()))
         .stdout(stdout.clone())
-        .stderr(stderr.clone());
-    for (key, value) in &plan.env {
-        wasi.env(key, value);
-    }
-    for preopen in &plan.preopens {
-        wasi.preopened_dir(&preopen.host, &preopen.guest, FsPerms::ReadWrite)?;
-    }
-    let wasi = wasi.build();
+        .stderr(stderr.clone())
+        .build();
 
     let mut linker = Linker::new(engine);
     if let Some(add_to_linker) = add_to_linker {

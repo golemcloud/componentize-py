@@ -11,7 +11,7 @@ use std::{
 use assert_cmd::{Command, cargo};
 use flate2::bufread::GzDecoder;
 use fs_extra::dir::CopyOptions;
-use predicates::prelude::predicate;
+use predicates::prelude::{PredicateBooleanExt, predicate};
 use tar::Archive;
 
 fn write_test_registry(directory: &Path, package: &str, wit: &str) -> anyhow::Result<PathBuf> {
@@ -448,5 +448,227 @@ fn install_numpy(path: &Path) -> anyhow::Result<()> {
 
     Archive::new(GzDecoder::new(&bytes[..])).unpack(path)?;
 
+    Ok(())
+}
+
+fn prepare_cli_world(dir: &Path, output: &str) -> anyhow::Result<String> {
+    if !dir.join("wit").exists() {
+        fs_extra::copy_items(&["./wit"], dir, &CopyOptions::new())?;
+    }
+    let assert = cargo::cargo_bin_cmd!("componentize-py")
+        .current_dir(dir)
+        .args([
+            "-d",
+            "wit",
+            "-w",
+            "wasi:cli/command@0.2.0",
+            "prepare",
+            output,
+        ])
+        .assert()
+        .success();
+    Ok(String::from_utf8(assert.get_output().stdout.clone())?
+        .trim()
+        .to_owned())
+}
+
+fn write_cli_app(dir: &Path, module: &str, prelude: &str, text: &str) -> anyhow::Result<PathBuf> {
+    let app = dir.join(module);
+    fs::create_dir_all(&app)?;
+    fs::write(
+        app.join(format!("{module}.py")),
+        format!(
+            "{prelude}from wit.exports.wasi.cli_v0_2 import run, Run\n\n\
+             @run.guest\nclass Cli(Run):\n    def run(self) -> None:\n        print({text:?})\n"
+        ),
+    )?;
+    Ok(app)
+}
+
+fn assemble_cmd(dir: &Path, module: &str, app: &Path, extra: &[&str]) -> Command {
+    let mut command = cargo::cargo_bin_cmd!("componentize-py");
+    command
+        .current_dir(dir)
+        .args(["assemble", "--prepared", "prepared"])
+        .args(extra)
+        .args([module, "-p"])
+        .arg(format!("app={}", app.display()))
+        .args(["-o", &format!("{module}.wasm")]);
+    command
+}
+
+fn tree(dir: &Path) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            files.extend(tree(&path)?);
+        } else {
+            files.push((path.clone(), fs::read(&path)?));
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+#[test]
+fn prepared_assets_assemble_unrelated_apps() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let identity = prepare_cli_world(dir.path(), "prepared")?;
+    assert_eq!(
+        prepare_cli_world(dir.path(), "prepared-again")?,
+        identity,
+        "preparing the same WIT twice gives the same identity"
+    );
+    let before = tree(&dir.path().join("prepared"))?;
+
+    for (module, text) in [("first", "first app"), ("second", "the second app")] {
+        let app = write_cli_app(dir.path(), module, "", text)?;
+        assemble_cmd(dir.path(), module, &app, &["--expect-identity", &identity])
+            .assert()
+            .success();
+
+        Command::new("wasmtime")
+            .current_dir(dir.path())
+            .args(["run", &format!("{module}.wasm")])
+            .assert()
+            .success()
+            .stdout(format!("{text}\n"));
+    }
+
+    assert!(
+        before == tree(&dir.path().join("prepared"))?,
+        "assembly does not change the prepared assets"
+    );
+    Ok(())
+}
+
+#[test]
+fn assemble_rejects_mismatched_assets_before_imports() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    prepare_cli_world(dir.path(), "prepared")?;
+    // Importing the app fails with a marker message.
+    let app = write_cli_app(
+        dir.path(),
+        "marker",
+        "raise RuntimeError('the app was imported')\n",
+        "ok",
+    )?;
+    let imported = || predicate::str::contains("the app was imported");
+
+    assemble_cmd(dir.path(), "marker", &app, &[])
+        .assert()
+        .failure()
+        .stderr(imported());
+
+    let blob = fs::read_dir(dir.path().join("prepared/blobs"))?
+        .next()
+        .unwrap()?
+        .path();
+    let original = fs::read(&blob)?;
+    let mut changed = original.clone();
+    changed[0] ^= 1;
+    fs::write(&blob, &changed)?;
+    assemble_cmd(dir.path(), "marker", &app, &[])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("does not match its digest").and(imported().not()));
+    fs::write(&blob, &original)?;
+
+    fs::write(dir.path().join("prepared/extra"), "")?;
+    assemble_cmd(dir.path(), "marker", &app, &[])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unexpected entry `extra`").and(imported().not()));
+    fs::remove_file(dir.path().join("prepared/extra"))?;
+
+    assemble_cmd(dir.path(), "marker", &app, &["--expect-identity", "0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not 0").and(imported().not()));
+    Ok(())
+}
+
+#[test]
+fn assemble_skips_its_output_in_the_build_digest() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    prepare_cli_world(dir.path(), "prepared")?;
+    // The app prints a value that it draws from the build's entropy on import.
+    let app = dir.path().join("entropy");
+    fs::create_dir(&app)?;
+    let source = "import random\n\nVALUE = random.random()\n\n\
+                  from wit.exports.wasi.cli_v0_2 import run, Run\n\n\
+                  @run.guest\nclass Cli(Run):\n    def run(self) -> None:\n        print(VALUE)\n";
+    fs::write(app.join("entropy.py"), source)?;
+    // With the default Python path and output, the output is in the app
+    // directory from the second build on.
+    let value = || -> anyhow::Result<String> {
+        cargo::cargo_bin_cmd!("componentize-py")
+            .current_dir(&app)
+            .args(["assemble", "--prepared", "../prepared", "entropy"])
+            .assert()
+            .success();
+        let run = Command::new("wasmtime")
+            .current_dir(&app)
+            .args(["run", "index.wasm"])
+            .assert()
+            .success();
+        Ok(String::from_utf8(run.get_output().stdout.clone())?)
+    };
+
+    let first = value()?;
+    assert_eq!(
+        value()?,
+        first,
+        "a rebuild does not depend on the previous output"
+    );
+
+    fs::write(app.join("entropy.py"), format!("{source}# changed\n"))?;
+    assert_ne!(value()?, first, "a changed source changes the entropy");
+    Ok(())
+}
+
+#[test]
+fn assemble_leaves_the_app_directory_unchanged() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    prepare_cli_world(dir.path(), "prepared")?;
+    // Each write fails in the guest, which catches the error.
+    let app = write_cli_app(
+        dir.path(),
+        "writer",
+        "for path in ['/app/writer.py', '/app/created']:\n    \
+         try:\n        open(path, 'a').close()\n    \
+         except OSError:\n        pass\n    \
+         else:\n        raise RuntimeError(f'wrote {path}')\n",
+        "ok",
+    )?;
+    let before = tree(&app)?;
+
+    assemble_cmd(dir.path(), "writer", &app, &[])
+        .assert()
+        .success();
+    assert!(before == tree(&app)?, "assembly does not change the app");
+
+    Command::new("wasmtime")
+        .current_dir(dir.path())
+        .args(["run", "writer.wasm"])
+        .assert()
+        .success()
+        .stdout("ok\n");
+    Ok(())
+}
+
+#[test]
+fn assemble_rejects_apps_that_configure_wit() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    prepare_cli_world(dir.path(), "prepared")?;
+    let app = write_cli_app(dir.path(), "configured", "", "ok")?;
+    fs::create_dir(app.join("sdk"))?;
+    fs::write(app.join("sdk/componentize-py.toml"), "")?;
+
+    assemble_cmd(dir.path(), "configured", &app, &[])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("configures WIT bindings"));
     Ok(())
 }

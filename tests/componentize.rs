@@ -590,6 +590,45 @@ fn assemble_rejects_mismatched_assets_before_imports() -> anyhow::Result<()> {
 }
 
 #[test]
+fn assemble_skips_its_output_in_the_build_digest() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    prepare_cli_world(dir.path(), "prepared")?;
+    // The app prints a value that it draws from the build's entropy on import.
+    let app = dir.path().join("entropy");
+    fs::create_dir(&app)?;
+    let source = "import random\n\nVALUE = random.random()\n\n\
+                  from wit.exports.wasi.cli_v0_2 import run, Run\n\n\
+                  @run.guest\nclass Cli(Run):\n    def run(self) -> None:\n        print(VALUE)\n";
+    fs::write(app.join("entropy.py"), source)?;
+    // With the default Python path and output, the output is in the app
+    // directory from the second build on.
+    let value = || -> anyhow::Result<String> {
+        cargo::cargo_bin_cmd!("componentize-py")
+            .current_dir(&app)
+            .args(["assemble", "--prepared", "../prepared", "entropy"])
+            .assert()
+            .success();
+        let run = Command::new("wasmtime")
+            .current_dir(&app)
+            .args(["run", "index.wasm"])
+            .assert()
+            .success();
+        Ok(String::from_utf8(run.get_output().stdout.clone())?)
+    };
+
+    let first = value()?;
+    assert_eq!(
+        value()?,
+        first,
+        "a rebuild does not depend on the previous output"
+    );
+
+    fs::write(app.join("entropy.py"), format!("{source}# changed\n"))?;
+    assert_ne!(value()?, first, "a changed source changes the entropy");
+    Ok(())
+}
+
+#[test]
 fn assemble_leaves_the_app_directory_unchanged() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     prepare_cli_world(dir.path(), "prepared")?;

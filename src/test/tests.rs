@@ -2336,6 +2336,7 @@ class GuestImpl(Guest):
             app_name: "app",
             python_path: &[("app", &app)],
             stack_size: None,
+            output: None,
         }
         .assemble()?;
 

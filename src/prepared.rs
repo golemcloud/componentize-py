@@ -377,6 +377,10 @@ pub struct Assembler<'a> {
     pub python_path: &'a [(&'a str, &'a Path)],
     /// See [`ComponentGenerator::stack_size`].
     pub stack_size: Option<u32>,
+    /// The file that the caller writes the component to.  The build digest
+    /// skips it, so a previous output inside a Python path directory does not
+    /// change the next build.
+    pub output: Option<&'a Path>,
 }
 
 /// A linked component and the plan to initialize it.
@@ -470,7 +474,7 @@ impl Assembler<'_> {
                     .iter()
                     .map(|&(_, path)| path)
                     .collect::<Vec<_>>(),
-                None,
+                self.output,
             )?,
         );
 

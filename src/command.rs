@@ -391,6 +391,11 @@ fn assemble(common: Common, assemble: Assemble) -> Result<()> {
         })
         .collect::<Vec<_>>();
 
+    // The output's directory is created before the digest, so that a build
+    // that creates it does not change the next build's digest.
+    if let Some(parent) = assemble.output.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let assembly = Assembler {
         prepared: &prepared,
         app_name: &assemble.app_name,
@@ -399,13 +404,10 @@ fn assemble(common: Common, assemble: Assemble) -> Result<()> {
             .map(|(name, path)| (name.as_str(), path.as_path()))
             .collect::<Vec<_>>(),
         stack_size: assemble.stack_size,
+        output: Some(&assemble.output),
     }
     .assemble()?;
     let component = Runtime::new()?.block_on(assembly.initialize_default())?;
-
-    if let Some(parent) = assemble.output.parent() {
-        fs::create_dir_all(parent)?;
-    }
     fs::write(&assemble.output, component)?;
 
     if !common.quiet {

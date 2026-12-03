@@ -11,7 +11,7 @@ use std::{
 use assert_cmd::{Command, cargo};
 use flate2::bufread::GzDecoder;
 use fs_extra::dir::CopyOptions;
-use predicates::prelude::predicate;
+use predicates::prelude::{PredicateBooleanExt, predicate};
 use tar::Archive;
 
 fn write_test_registry(directory: &Path, package: &str, wit: &str) -> anyhow::Result<PathBuf> {
@@ -547,20 +547,19 @@ fn prepared_assets_assemble_unrelated_apps() -> anyhow::Result<()> {
 fn assemble_rejects_mismatched_assets_before_imports() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     prepare_cli_world(dir.path(), "prepared")?;
-    // Importing the app writes a marker into its own directory.
+    // Importing the app fails with a marker message.
     let app = write_cli_app(
         dir.path(),
         "marker",
-        "open('/app/imported', 'w').close()\n",
+        "raise RuntimeError('the app was imported')\n",
         "ok",
     )?;
-    let marker = app.join("imported");
+    let imported = || predicate::str::contains("the app was imported");
 
     assemble_cmd(dir.path(), "marker", &app, &[])
         .assert()
-        .success();
-    assert!(marker.exists(), "intact assets import the app");
-    fs::remove_file(&marker)?;
+        .failure()
+        .stderr(imported());
 
     let blob = fs::read_dir(dir.path().join("prepared/blobs"))?
         .next()
@@ -573,22 +572,50 @@ fn assemble_rejects_mismatched_assets_before_imports() -> anyhow::Result<()> {
     assemble_cmd(dir.path(), "marker", &app, &[])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("does not match its digest"));
+        .stderr(predicate::str::contains("does not match its digest").and(imported().not()));
     fs::write(&blob, &original)?;
 
     fs::write(dir.path().join("prepared/extra"), "")?;
     assemble_cmd(dir.path(), "marker", &app, &[])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("unexpected entry `extra`"));
+        .stderr(predicate::str::contains("unexpected entry `extra`").and(imported().not()));
     fs::remove_file(dir.path().join("prepared/extra"))?;
 
     assemble_cmd(dir.path(), "marker", &app, &["--expect-identity", "0"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("not 0"));
+        .stderr(predicate::str::contains("not 0").and(imported().not()));
+    Ok(())
+}
 
-    assert!(!marker.exists(), "rejected assets do not import the app");
+#[test]
+fn assemble_leaves_the_app_directory_unchanged() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    prepare_cli_world(dir.path(), "prepared")?;
+    // Each write fails in the guest, which catches the error.
+    let app = write_cli_app(
+        dir.path(),
+        "writer",
+        "for path in ['/app/writer.py', '/app/created']:\n    \
+         try:\n        open(path, 'a').close()\n    \
+         except OSError:\n        pass\n    \
+         else:\n        raise RuntimeError(f'wrote {path}')\n",
+        "ok",
+    )?;
+    let before = tree(&app)?;
+
+    assemble_cmd(dir.path(), "writer", &app, &[])
+        .assert()
+        .success();
+    assert!(before == tree(&app)?, "assembly does not change the app");
+
+    Command::new("wasmtime")
+        .current_dir(dir.path())
+        .args(["run", "writer.wasm"])
+        .assert()
+        .success()
+        .stdout("ok\n");
     Ok(())
 }
 

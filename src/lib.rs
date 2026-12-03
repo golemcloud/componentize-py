@@ -1294,8 +1294,11 @@ impl InitPlan {
     }
 
     /// Returns a WASI context builder with the plan's environment variables,
-    /// preopens and entropy, and the build clocks.  The caller sets stdin,
-    /// stdout and stderr, and may add environment variables.
+    /// read-only preopens and entropy, and the build clocks.  The caller sets
+    /// stdin, stdout and stderr, and may add environment variables.
+    ///
+    /// Initialization cannot change the directories it reads: a write to a
+    /// preopen fails in the guest, and the guest can catch the error.
     pub fn wasi_builder(&self) -> Result<WasiCtxBuilder> {
         let mut wasi = WasiCtxBuilder::new();
         wasi.secure_random(Deterministic::new(self.entropy.random_bytes.clone()))
@@ -1307,7 +1310,7 @@ impl InitPlan {
             wasi.env(key, value);
         }
         for preopen in &self.preopens {
-            wasi.preopened_dir(&preopen.host, &preopen.guest, FsPerms::ReadWrite)
+            wasi.preopened_dir(&preopen.host, &preopen.guest, FsPerms::ReadOnly)
                 .map_err(|error| Error::from(error).context(preopen.host.display().to_string()))?;
         }
         Ok(wasi)
